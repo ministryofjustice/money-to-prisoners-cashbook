@@ -144,13 +144,13 @@ jobs:
 
       
       - name: Install kubectl
-        if: ${{ github.ref_name == 'main' && vars.GHA_DEPLOY_ENABLED == 'true' }}
+        if: ${{ github.ref_name == 'main' }}
         uses: azure/setup-kubectl@v4
         with:
           version: v1.32.9
 
       - name: Deploy to test
-        if: ${{ github.ref_name == 'main' && vars.GHA_DEPLOY_ENABLED == 'true' }}
+        if: ${{ github.ref_name == 'main' }}
         env:
           VERSION: ${{ steps.tags.outputs.version }}
           GHCR_PACKAGE: ${{ steps.tags.outputs.ghcr_package }}
