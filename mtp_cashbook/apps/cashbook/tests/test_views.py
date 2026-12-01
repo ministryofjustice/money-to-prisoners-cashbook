@@ -566,6 +566,13 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             {'id': 'A1234GG-1'},
         ],
     )
+    @mock.patch(
+        'cashbook.views.prisoner_search.get_location',
+        return_value={
+            'nomis_id': 'LEI',
+            'name': 'LEEDS (HMP)',
+        },
+    )
     def test_new_credits_submit_with_uncreditable(self, *_):
         with NotifyMock() as rsps:
             # get new credits
