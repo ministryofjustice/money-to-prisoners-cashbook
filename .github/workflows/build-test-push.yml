@@ -198,6 +198,7 @@ jobs:
     needs: merge-and-deploy
     if: ${{ github.ref_name == 'main' && github.event_name == 'push' && vars.PARITY_DEPLOY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
+    permissions: {}
     environment: parity
     # never run two parity deploys of the same app at once; the later one wins
     concurrency:
