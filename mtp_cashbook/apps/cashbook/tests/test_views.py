@@ -450,10 +450,11 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, '2 credits sent to NOMIS')
-        logger_error_messages = [call[0] for call in mock_logger.error.call_args_list]
-        self.assertEqual(len(logger_error_messages), 1)
+        mock_logger.error.assert_not_called()
+        logger_warning_messages = [call[0] for call in mock_logger.warning.call_args_list]
+        self.assertEqual(len(logger_warning_messages), 1)
         self.assertEqual(
-            logger_error_messages[0], (
+            logger_warning_messages[0], (
                 'NOMIS account balance for %(prisoner_number)s exceeds cap',
                 {'prisoner_number': 'A1234GG'}
             )
