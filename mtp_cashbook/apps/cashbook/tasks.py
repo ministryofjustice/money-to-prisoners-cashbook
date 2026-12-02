@@ -125,7 +125,9 @@ def check_balance_is_below_cap(prison, prisoner_number):
     else:
         prisoner_account_balance = sum(nomis_account_balances[account] for account in NOMIS_ACCOUNTS)
         if prisoner_account_balance > settings.PRISONER_CAPPING_THRESHOLD_IN_POUNDS * 100:
-            logger.error(
+            # a warning rather than an error, so it is recorded in the logs and Application Insights
+            # but does not go to Sentry: it is not a fault in the service and needs no action from developers
+            logger.warning(
                 'NOMIS account balance for %(prisoner_number)s exceeds cap',
                 {'prisoner_number': prisoner_number}
             )
