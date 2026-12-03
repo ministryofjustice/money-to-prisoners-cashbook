@@ -109,6 +109,18 @@ NB: you should pull updates before pushing to merge correctly.
 
 This is handled by [money-to-prisoners-deploy](https://github.com/ministryofjustice/money-to-prisoners-deploy/).
 
+### NOMIS credit recovery
+
+Release the shared client and deploy the API with the credit-claim migration before
+deploying Cashbook. The claim prevents repeat writes once all Cashbook workers run
+the new code. Drain workers running the old code during the rollout.
+
+After a NOMIS credit write has been claimed, submitting the credit again checks its
+original transaction reference. If the transaction is still unknown, the credit
+stays pending. Support should use the credit ID and the original prison and prisoner
+number to confirm with Syscon that the original write finished without posting
+before using the existing manual-credit process.
+
 ## Additional Bespoke Packages
 
 There are several dependencies of the ``money-to-prisoners-cashbook`` python library which are maintained by this team, so they may require code-changes when the dependencies (e.g. Django) of the ``money-to-prisoners-cashbook`` python library are incremented.

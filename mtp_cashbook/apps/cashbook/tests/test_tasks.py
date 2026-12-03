@@ -1,0 +1,89 @@
+from unittest import mock
+
+from django.test import SimpleTestCase
+from requests.exceptions import HTTPError, ReadTimeout
+
+from cashbook.tasks import credit_individual_credit_to_nomis
+
+
+class CreditNOMISTaskTestCase(SimpleTestCase):
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    @mock.patch('cashbook.tasks.send_email')
+    def test_replayed_task_only_looks_up_the_original_transaction(self, send_email, nomis, get_session):
+        attempt = {'prison': 'BXI', 'prisoner_number': 'A1234BC', 'amount': 5200}
+        api_session = get_session.return_value
+        api_session.post.side_effect = [
+            mock.Mock(status_code=201, **{'json.return_value': attempt}),
+            mock.Mock(status_code=200, **{'json.return_value': attempt}),
+            mock.Mock(status_code=204),
+        ]
+        nomis.create_transaction.side_effect = ReadTimeout()
+        nomis.get_transaction_by_client_unique_ref.side_effect = [
+            HTTPError(response=mock.Mock(status_code=404)),
+            {'id': '6179604-1', 'amount': 5200, 'type': {'code': 'MTDS'}},
+        ]
+
+        credit = {'sender_name': 'Sender'}
+        with self.assertLogs('mtp', level='ERROR'):
+            credit_individual_credit_to_nomis(None, {}, 48, credit)
+        credit_individual_credit_to_nomis(None, {}, 48, credit)
+
+        nomis.create_transaction.assert_called_once()
+        first_lookup, second_lookup = nomis.get_transaction_by_client_unique_ref.call_args_list
+        self.assertEqual(first_lookup, second_lookup)
+        self.assertEqual(second_lookup.kwargs['record_id'], '48')
+        self.assertEqual(api_session.post.call_args_list, [
+            mock.call('credits/48/actions/claim-nomis-credit/'),
+            mock.call('credits/48/actions/claim-nomis-credit/'),
+            mock.call('credits/actions/credit/', json=[
+                {'id': 48, 'credited': True, 'nomis_transaction_id': '6179604-1'},
+            ]),
+        ])
+        send_email.assert_not_called()
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    def test_ineligible_credit_skips_nomis(self, nomis, get_session):
+        get_session.return_value.post.return_value.status_code = 204
+
+        credit_individual_credit_to_nomis(None, {}, 48, {})
+
+        nomis.create_transaction.assert_not_called()
+        nomis.get_transaction_by_client_unique_ref.assert_not_called()
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    @mock.patch('cashbook.tasks.send_email')
+    def test_concurrent_completion_does_not_send_another_confirmation(self, send_email, nomis, get_session):
+        get_session.return_value.post.side_effect = [
+            mock.Mock(status_code=200, **{'json.return_value': {
+                'prison': 'BXI', 'prisoner_number': 'A1234BC', 'amount': 5200,
+            }}),
+            mock.Mock(status_code=200),
+        ]
+        nomis.get_transaction_by_client_unique_ref.return_value = {
+            'id': '6179604-1', 'amount': 5200, 'type': {'code': 'MTDS'},
+        }
+
+        credit_individual_credit_to_nomis(None, {}, 48, {'sender_email': 'sender@example.com'})
+
+        nomis.create_transaction.assert_not_called()
+        send_email.assert_not_called()
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    def test_lookup_with_different_amount_leaves_credit_pending(self, nomis, get_session):
+        get_session.return_value.post.return_value = mock.Mock(status_code=200, **{'json.return_value': {
+            'prison': 'BXI', 'prisoner_number': 'A1234BC', 'amount': 5200,
+        }})
+        nomis.get_transaction_by_client_unique_ref.return_value = {
+            'id': '6179604-1', 'amount': 1000, 'type': {'code': 'MTDS'},
+        }
+
+        with self.assertLogs('mtp', level='ERROR') as logs:
+            credit_individual_credit_to_nomis(None, {}, 48, {})
+
+        self.assertIn('ERROR:mtp:NOMIS transaction did not match credit 48', logs.output)
+        get_session.return_value.post.assert_called_once_with('credits/48/actions/claim-nomis-credit/')
+        nomis.create_transaction.assert_not_called()
