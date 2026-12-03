@@ -49,6 +49,7 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
         thread_local.nomis_session = requests.Session()
 
     attempt = claim.json()
+    amount = attempt['amount']
     transaction_args = {
         'prison_id': attempt['prison'],
         'prisoner_number': attempt['prisoner_number'],
@@ -57,10 +58,10 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
     }
     if claim.status_code == requests.codes.created:
         transaction_id = post_nomis_credit(
-            credit_id, credit['sender_name'], attempt['amount'], transaction_args, api_session,
+            credit_id, credit['sender_name'], amount, transaction_args, api_session,
         )
     else:
-        transaction_id = find_nomis_credit(credit_id, attempt['amount'], transaction_args)
+        transaction_id = find_nomis_credit(credit_id, amount, transaction_args)
     if not transaction_id:
         return
 
@@ -76,7 +77,7 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
             template_name='cashbook-credited-confirmation',
             to=credit['sender_email'],
             personalisation={
-                'amount': format_currency(credit['amount']),
+                'amount': format_currency(amount),
                 'has_ref_number': 'yes' if ref_number else 'no',
                 'ref_number': ref_number,
                 'received_at': format_date(credit['received_at'], 'd/m/Y'),

@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from unittest import mock
 
 from django.test import SimpleTestCase
@@ -7,6 +8,31 @@ from cashbook.tasks import credit_individual_credit_to_nomis
 
 
 class CreditNOMISTaskTestCase(SimpleTestCase):
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    @mock.patch('cashbook.tasks.send_email')
+    def test_confirmation_uses_the_amount_claimed_by_the_api(self, send_email, nomis, get_session):
+        get_session.return_value.post.side_effect = [
+            mock.Mock(status_code=201, **{'json.return_value': {
+                'prison': 'BXI', 'prisoner_number': 'A1234BC', 'amount': 5200,
+            }}),
+            mock.Mock(status_code=204),
+        ]
+        nomis.create_transaction.return_value = {'id': '6179604-1'}
+        queued_credit = {
+            'sender_name': 'Sender',
+            'sender_email': 'sender@example.com',
+            'amount': 5100,
+            'received_at': datetime(2026, 11, 30, tzinfo=timezone.utc),
+        }
+
+        credit_individual_credit_to_nomis(None, {}, 48, queued_credit)
+
+        nomis.create_transaction.assert_called_once()
+        self.assertEqual(nomis.create_transaction.call_args.kwargs['amount'], 5200)
+        send_email.assert_called_once()
+        self.assertEqual(send_email.call_args.kwargs['personalisation']['amount'], '£52.00')
+
     @mock.patch('cashbook.tasks.get_api_session_with_session')
     @mock.patch('cashbook.tasks.nomis')
     @mock.patch('cashbook.tasks.send_email')
