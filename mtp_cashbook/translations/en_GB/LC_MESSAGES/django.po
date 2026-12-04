@@ -508,8 +508,8 @@ msgstr ""
 msgid "We’re sorry but sometimes a fault in our system stops credits from being processed."
 msgstr ""
 
-#: templates/cashbook/new_credits.html:59
-msgid "Please wait a few minutes then send to NOMIS again."
+#: templates/cashbook/new_credits.html:65
+msgid "Wait a few minutes, then submit the credits again to check their status. Contact support if they are still pending."
 msgstr ""
 
 #: templates/cashbook/new_credits.html:61
