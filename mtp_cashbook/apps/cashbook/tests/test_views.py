@@ -597,6 +597,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             if kwargs['record_id'] == '1':
                 raise HTTPError(response=mock.Mock(
                     status_code=400, url='https://nomis.test/prison/BXI/offenders/A1234BC/transactions',
+                    **{'json.return_value': {'userMessage': 'ORA-20017: Offender not in specified prison'}},
                 ))
             return {'id': 'A1234GG-1'}
 

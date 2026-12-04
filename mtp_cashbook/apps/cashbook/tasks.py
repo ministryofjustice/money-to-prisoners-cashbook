@@ -111,7 +111,7 @@ def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_ses
         status = e.response.status_code
         if status == 409:
             logger.error('Credit %(credit_id)s was already present in NOMIS', {'credit_id': credit_id})
-        elif status in (400, 404, 422) and urlsplit(e.response.url or '').path.endswith('/transactions'):
+        elif is_nomis_credit_rejection(e.response):
             logger.warning('Credit %(credit_id)s was rejected by NOMIS', {'credit_id': credit_id})
             api_session.post('credits/actions/setmanual/', json={'credit_ids': [int(credit_id)]})
             return None
@@ -123,6 +123,27 @@ def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_ses
         logger.exception('NOMIS transaction outcome is unknown for credit %(credit_id)s', {'credit_id': credit_id})
 
     return find_nomis_credit(credit_id, amount, transaction_args)
+
+
+def is_nomis_credit_rejection(response):
+    if response.status_code not in (400, 404) or not urlsplit(response.url or '').path.endswith('/transactions'):
+        return False
+    try:
+        error = response.json()
+    except ValueError:
+        return False
+    message = error.get('userMessage') if isinstance(error, dict) else None
+    if not isinstance(message, str):
+        return False
+    if response.status_code == 404:
+        return message in ('Offender Not Found', 'Prison Not Found')
+
+    # Prison API also returns HTTP 400 for an unexpected finance exception (ORA-20013).
+    return message.startswith((
+        'ORA-20009:',  # Insufficient funds
+        'ORA-20017:',  # Offender not in the specified prison
+        'ORA-20018:',  # Invalid transaction type
+    ))
 
 
 def find_nomis_credit(credit_id, amount, transaction_args):

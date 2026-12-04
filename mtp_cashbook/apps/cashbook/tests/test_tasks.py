@@ -138,3 +138,31 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
             mock.call('credits/48/actions/release-nomis-credit-claim/', json={'claim_token': self.claim_token}),
         ])
         nomis.get_transaction_by_client_unique_ref.assert_not_called()
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    def test_unexpected_finance_error_recovers_a_posted_credit(self, nomis, get_session):
+        api_session = get_session.return_value
+        api_session.post.side_effect = [
+            mock.Mock(status_code=201, **{'json.return_value': {**self.details, 'claim_token': self.claim_token}}),
+            mock.Mock(status_code=204),
+        ]
+        nomis.create_transaction.side_effect = HTTPError(response=mock.Mock(
+            status_code=400, url='https://nomis.test/prison/BXI/offenders/A1234BC/transactions',
+            **{'json.return_value': {'userMessage': 'ORA-20013: Finance Exception'}},
+        ))
+        nomis.get_transaction_by_client_unique_ref.return_value = {
+            'id': '6179604-1', 'amount': 5200, 'type': {'code': 'MTDS'},
+        }
+
+        with self.assertLogs('mtp', level='ERROR'):
+            credit_individual_credit_to_nomis(None, {}, 48, {**self.details, 'sender_name': 'Sender'})
+
+        nomis.create_transaction.assert_called_once()
+        nomis.get_transaction_by_client_unique_ref.assert_called_once()
+        self.assertEqual(api_session.post.call_args_list, [
+            mock.call('credits/48/actions/claim-nomis-credit/', json=self.details),
+            mock.call('credits/actions/credit/', json=[
+                {'id': 48, 'credited': True, 'nomis_transaction_id': '6179604-1'},
+            ]),
+        ])
