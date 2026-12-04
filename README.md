@@ -116,10 +116,11 @@ Cashbook. Pause Cashbook credit submissions and drain the old workers before ena
 the new workers. Preserve the API claim records if rolling back after the new workers
 have run, and resolve any pending attempts before resuming automatic crediting on old code.
 
-If authentication fails or connecting to Prison API times out before sending the POST, Cashbook
-can release the claim for a fresh submission. After an ambiguous outcome, submitting
-the credit again checks its original reference. If the outcome is still unknown, the
-credit stays pending. Support should confirm that the original worker has finished and
+If the API claim response is lost, Cashbook retries the claim request once with the same
+token before contacting NOMIS. If Cashbook can establish that the credit POST was never
+sent, it can release the claim for a fresh submission. After an ambiguous NOMIS outcome,
+submitting the credit again checks its original reference. If the outcome is still unknown,
+the credit stays pending. Support should confirm that the original worker has finished and
 check the original credit reference with Syscon. Once Syscon confirms that no credit
 was applied, run `manage.py mark_unposted_nomis_credit_manual <credit_id> <clerk> --confirmed-unposted`
 in the API to move the credit into the clerk's manual queue.

@@ -1,17 +1,19 @@
 import logging
 from threading import local
 from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 
 from django.conf import settings
 from django.utils.dateformat import format as format_date
 from mtp_common import nomis
 from mtp_common.auth.api_client import get_api_session_with_session
+from mtp_common.auth.exceptions import HttpServerError
 from mtp_common.nomis import CreditTransactionNotSent
 from mtp_common.spooling import spoolable
 from mtp_common.tasks import send_email
 from mtp_common.utils import format_currency
 import requests
-from requests.exceptions import HTTPError, RequestException
+from requests.exceptions import ChunkedEncodingError, ConnectionError, HTTPError, RequestException, Timeout
 
 logger = logging.getLogger('mtp')
 
@@ -43,7 +45,8 @@ def credit_selected_credits_to_nomis(*, user, user_session, selected_credit_ids,
 def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
     api_session = get_api_session_with_session(user, user_session)
     selected_details = {field: credit[field] for field in ('prison', 'prisoner_number', 'amount')}
-    claim = api_session.post(f'credits/{credit_id}/actions/claim-nomis-credit/', json=selected_details)
+    selected_details['claim_token'] = str(uuid4())
+    claim = _post_nomis_claim_action(api_session, f'credits/{credit_id}/actions/claim-nomis-credit/', selected_details)
     if claim.status_code == requests.codes.no_content:
         return
 
@@ -93,6 +96,14 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
         )
 
 
+def _post_nomis_claim_action(api_session, path, payload):
+    # The token identifies the same claim across API retries and protects later claims from stale releases.
+    try:
+        return api_session.post(path, json=payload)
+    except (ChunkedEncodingError, ConnectionError, HttpServerError, Timeout):
+        return api_session.post(path, json=payload)
+
+
 def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_session):
     amount = attempt['amount']
     try:
@@ -103,8 +114,9 @@ def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_ses
             return response['id']
     except CreditTransactionNotSent:
         logger.warning('NOMIS credit %(credit_id)s could not be sent', {'credit_id': credit_id}, exc_info=True)
-        api_session.post(
-            f'credits/{credit_id}/actions/release-nomis-credit-claim/', json={'claim_token': attempt['claim_token']},
+        _post_nomis_claim_action(
+            api_session, f'credits/{credit_id}/actions/release-nomis-credit-claim/',
+            {'claim_token': attempt['claim_token']},
         )
         return None
     except HTTPError as e:

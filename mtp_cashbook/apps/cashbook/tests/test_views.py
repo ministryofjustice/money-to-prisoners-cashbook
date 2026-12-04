@@ -69,7 +69,7 @@ def mock_nomis_credit_claims(rsps, *credits):
             rsps.POST,
             api_url(f'/credits/{credit["id"]}/actions/claim-nomis-credit/'),
             json={**selected, 'claim_token': 'a11d8ce9-c0f7-4c44-8838-7a0e4c964a55'},
-            match=[responses.matchers.json_params_matcher(selected)],
+            match=[responses.matchers.json_params_matcher(selected, strict_match=False)],
             status=201,
         )
 
