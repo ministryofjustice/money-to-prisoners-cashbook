@@ -111,15 +111,18 @@ This is handled by [money-to-prisoners-deploy](https://github.com/ministryofjust
 
 ### NOMIS credit recovery
 
-Release the shared client and deploy the API with the credit-claim migration before
-deploying Cashbook. The claim prevents repeat writes once all Cashbook workers run
-the new code. Drain workers running the old code during the rollout.
+Release the shared client and apply the API credit-claim migrations before deploying
+Cashbook. Pause Cashbook credit submissions and drain the old workers before enabling
+the new workers. Preserve the API claim records if rolling back after the new workers
+have run, and resolve any pending attempts before resuming automatic crediting on old code.
 
-After a NOMIS credit write has been claimed, submitting the credit again checks its
-original transaction reference. If the transaction is still unknown, the credit
-stays pending. Support should use the credit ID and the original prison and prisoner
-number to confirm with Syscon that the original write finished without posting
-before using the existing manual-credit process.
+If authentication fails or connecting to Prison API times out before sending the POST, Cashbook
+can release the claim for a fresh submission. After an ambiguous outcome, submitting
+the credit again checks its original reference. If the outcome is still unknown, the
+credit stays pending. Support should confirm that the original worker has finished and
+check the original credit reference with Syscon. Once Syscon confirms that no credit
+was applied, run `manage.py mark_unposted_nomis_credit_manual <credit_id> <clerk> --confirmed-unposted`
+in the API to move the credit into the clerk's manual queue.
 
 ## Additional Bespoke Packages
 

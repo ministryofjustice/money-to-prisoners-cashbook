@@ -6,6 +6,7 @@ from django.conf import settings
 from django.utils.dateformat import format as format_date
 from mtp_common import nomis
 from mtp_common.auth.api_client import get_api_session_with_session
+from mtp_common.nomis import CreditTransactionNotSent
 from mtp_common.spooling import spoolable
 from mtp_common.tasks import send_email
 from mtp_common.utils import format_currency
@@ -41,7 +42,8 @@ def credit_selected_credits_to_nomis(*, user, user_session, selected_credit_ids,
 @spoolable()
 def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
     api_session = get_api_session_with_session(user, user_session)
-    claim = api_session.post(f'credits/{credit_id}/actions/claim-nomis-credit/')
+    selected_details = {field: credit[field] for field in ('prison', 'prisoner_number', 'amount')}
+    claim = api_session.post(f'credits/{credit_id}/actions/claim-nomis-credit/', json=selected_details)
     if claim.status_code == requests.codes.no_content:
         return
 
@@ -58,7 +60,7 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
     }
     if claim.status_code == requests.codes.created:
         transaction_id = post_nomis_credit(
-            credit_id, credit['sender_name'], amount, transaction_args, api_session,
+            credit_id, credit['sender_name'], attempt, transaction_args, api_session,
         )
     else:
         transaction_id = find_nomis_credit(credit_id, amount, transaction_args)
@@ -91,13 +93,20 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
         )
 
 
-def post_nomis_credit(credit_id, sender_name, amount, transaction_args, api_session):
+def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_session):
+    amount = attempt['amount']
     try:
         response = nomis.create_transaction(
             **transaction_args, amount=amount, description=f'Sent by {sender_name}', transaction_type='MTDS',
         )
         if isinstance(response, dict) and response.get('id'):
             return response['id']
+    except CreditTransactionNotSent:
+        logger.warning('NOMIS credit %(credit_id)s could not be sent', {'credit_id': credit_id}, exc_info=True)
+        api_session.post(
+            f'credits/{credit_id}/actions/release-nomis-credit-claim/', json={'claim_token': attempt['claim_token']},
+        )
+        return None
     except HTTPError as e:
         status = e.response.status_code
         if status == 409:

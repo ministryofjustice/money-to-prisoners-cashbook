@@ -2,12 +2,16 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from django.test import SimpleTestCase
+from mtp_common.nomis import CreditTransactionNotSent
 from requests.exceptions import HTTPError, ReadTimeout
 
 from cashbook.tasks import credit_individual_credit_to_nomis
 
 
 class CreditNOMISTaskTestCase(SimpleTestCase):
+    details = {'prison': 'BXI', 'prisoner_number': 'A1234BC', 'amount': 5200}
+    claim_token = 'a11d8ce9-c0f7-4c44-8838-7a0e4c964a55'
+
     @mock.patch('cashbook.tasks.get_api_session_with_session')
     @mock.patch('cashbook.tasks.nomis')
     @mock.patch('cashbook.tasks.send_email')
@@ -20,9 +24,9 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
         ]
         nomis.create_transaction.return_value = {'id': '6179604-1'}
         queued_credit = {
+            **self.details,
             'sender_name': 'Sender',
             'sender_email': 'sender@example.com',
-            'amount': 5100,
             'received_at': datetime(2026, 11, 30, tzinfo=timezone.utc),
         }
 
@@ -37,7 +41,7 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
     @mock.patch('cashbook.tasks.nomis')
     @mock.patch('cashbook.tasks.send_email')
     def test_replayed_task_only_looks_up_the_original_transaction(self, send_email, nomis, get_session):
-        attempt = {'prison': 'BXI', 'prisoner_number': 'A1234BC', 'amount': 5200}
+        attempt = self.details
         api_session = get_session.return_value
         api_session.post.side_effect = [
             mock.Mock(status_code=201, **{'json.return_value': attempt}),
@@ -50,7 +54,7 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
             {'id': '6179604-1', 'amount': 5200, 'type': {'code': 'MTDS'}},
         ]
 
-        credit = {'sender_name': 'Sender'}
+        credit = {**self.details, 'sender_name': 'Sender'}
         with self.assertLogs('mtp', level='ERROR'):
             credit_individual_credit_to_nomis(None, {}, 48, credit)
         credit_individual_credit_to_nomis(None, {}, 48, credit)
@@ -60,8 +64,8 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
         self.assertEqual(first_lookup, second_lookup)
         self.assertEqual(second_lookup.kwargs['record_id'], '48')
         self.assertEqual(api_session.post.call_args_list, [
-            mock.call('credits/48/actions/claim-nomis-credit/'),
-            mock.call('credits/48/actions/claim-nomis-credit/'),
+            mock.call('credits/48/actions/claim-nomis-credit/', json=self.details),
+            mock.call('credits/48/actions/claim-nomis-credit/', json=self.details),
             mock.call('credits/actions/credit/', json=[
                 {'id': 48, 'credited': True, 'nomis_transaction_id': '6179604-1'},
             ]),
@@ -73,7 +77,7 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
     def test_ineligible_credit_skips_nomis(self, nomis, get_session):
         get_session.return_value.post.return_value.status_code = 204
 
-        credit_individual_credit_to_nomis(None, {}, 48, {})
+        credit_individual_credit_to_nomis(None, {}, 48, self.details)
 
         nomis.create_transaction.assert_not_called()
         nomis.get_transaction_by_client_unique_ref.assert_not_called()
@@ -92,7 +96,7 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
             'id': '6179604-1', 'amount': 5200, 'type': {'code': 'MTDS'},
         }
 
-        credit_individual_credit_to_nomis(None, {}, 48, {'sender_email': 'sender@example.com'})
+        credit_individual_credit_to_nomis(None, {}, 48, {**self.details, 'sender_email': 'sender@example.com'})
 
         nomis.create_transaction.assert_not_called()
         send_email.assert_not_called()
@@ -108,8 +112,29 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
         }
 
         with self.assertLogs('mtp', level='ERROR') as logs:
-            credit_individual_credit_to_nomis(None, {}, 48, {})
+            credit_individual_credit_to_nomis(None, {}, 48, self.details)
 
         self.assertIn('ERROR:mtp:NOMIS transaction did not match credit 48', logs.output)
-        get_session.return_value.post.assert_called_once_with('credits/48/actions/claim-nomis-credit/')
+        get_session.return_value.post.assert_called_once_with(
+            'credits/48/actions/claim-nomis-credit/', json=self.details,
+        )
         nomis.create_transaction.assert_not_called()
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    def test_unsent_credit_releases_only_its_own_claim(self, nomis, get_session):
+        api_session = get_session.return_value
+        api_session.post.side_effect = [
+            mock.Mock(status_code=201, **{'json.return_value': {**self.details, 'claim_token': self.claim_token}}),
+            mock.Mock(status_code=204),
+        ]
+        nomis.create_transaction.side_effect = CreditTransactionNotSent()
+
+        with self.assertLogs('mtp', level='WARNING'):
+            credit_individual_credit_to_nomis(None, {}, 48, {**self.details, 'sender_name': 'Sender'})
+
+        self.assertEqual(api_session.post.call_args_list, [
+            mock.call('credits/48/actions/claim-nomis-credit/', json=self.details),
+            mock.call('credits/48/actions/release-nomis-credit-claim/', json={'claim_token': self.claim_token}),
+        ])
+        nomis.get_transaction_by_client_unique_ref.assert_not_called()

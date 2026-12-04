@@ -64,10 +64,12 @@ EXPIRED_PROCESSING_BATCH = {
 
 def mock_nomis_credit_claims(rsps, *credits):
     for credit in credits:
+        selected = {key: credit[key] for key in ('prison', 'prisoner_number', 'amount')}
         rsps.add(
             rsps.POST,
             api_url(f'/credits/{credit["id"]}/actions/claim-nomis-credit/'),
-            json={key: credit[key] for key in ('prison', 'prisoner_number', 'amount')},
+            json={**selected, 'claim_token': 'a11d8ce9-c0f7-4c44-8838-7a0e4c964a55'},
+            match=[responses.matchers.json_params_matcher(selected)],
             status=201,
         )
 
