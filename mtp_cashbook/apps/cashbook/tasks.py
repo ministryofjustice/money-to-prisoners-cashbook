@@ -16,6 +16,7 @@ import requests
 from requests.exceptions import ChunkedEncodingError, ConnectionError, HTTPError, RequestException, Timeout
 
 logger = logging.getLogger('mtp')
+_TRANSIENT_CLAIM_API_ERRORS = (ChunkedEncodingError, ConnectionError, HttpServerError, Timeout)
 
 thread_local = local()
 thread_local.nomis_session = requests.Session()
@@ -45,8 +46,15 @@ def credit_selected_credits_to_nomis(*, user, user_session, selected_credit_ids,
 def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
     api_session = get_api_session_with_session(user, user_session)
     selected_details = {field: credit[field] for field in ('prison', 'prisoner_number', 'amount')}
-    selected_details['claim_token'] = str(uuid4())
-    claim = _post_nomis_claim_action(api_session, f'credits/{credit_id}/actions/claim-nomis-credit/', selected_details)
+    claim_token = str(uuid4())
+    selected_details['claim_token'] = claim_token
+    try:
+        claim = _post_nomis_claim_action(
+            api_session, f'credits/{credit_id}/actions/claim-nomis-credit/', selected_details,
+        )
+    except _TRANSIENT_CLAIM_API_ERRORS:
+        _release_nomis_claim(api_session, credit_id, claim_token, abandon=True)
+        raise
     if claim.status_code == requests.codes.no_content:
         return
 
@@ -100,8 +108,15 @@ def _post_nomis_claim_action(api_session, path, payload):
     # The token identifies the same claim across API retries and protects later claims from stale releases.
     try:
         return api_session.post(path, json=payload)
-    except (ChunkedEncodingError, ConnectionError, HttpServerError, Timeout):
+    except _TRANSIENT_CLAIM_API_ERRORS:
         return api_session.post(path, json=payload)
+
+
+def _release_nomis_claim(api_session, credit_id, claim_token, *, abandon=False):
+    payload = {'claim_token': claim_token}
+    if abandon:
+        payload['abandon'] = True
+    _post_nomis_claim_action(api_session, f'credits/{credit_id}/actions/release-nomis-credit-claim/', payload)
 
 
 def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_session):
@@ -114,10 +129,7 @@ def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_ses
             return response['id']
     except CreditTransactionNotSent:
         logger.warning('NOMIS credit %(credit_id)s could not be sent', {'credit_id': credit_id}, exc_info=True)
-        _post_nomis_claim_action(
-            api_session, f'credits/{credit_id}/actions/release-nomis-credit-claim/',
-            {'claim_token': attempt['claim_token']},
-        )
+        _release_nomis_claim(api_session, credit_id, attempt['claim_token'])
         return None
     except HTTPError as e:
         status = e.response.status_code

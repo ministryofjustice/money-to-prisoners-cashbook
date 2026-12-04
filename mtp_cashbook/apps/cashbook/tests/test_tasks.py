@@ -103,6 +103,24 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
 
     @mock.patch('cashbook.tasks.get_api_session_with_session')
     @mock.patch('cashbook.tasks.nomis')
+    def test_two_failed_claim_responses_retire_the_token_before_any_nomis_call(self, nomis, get_session):
+        api_session = get_session.return_value
+        api_session.post.side_effect = [ReadTimeout(), HttpServerError('502 Bad Gateway'), mock.Mock(status_code=204)]
+
+        with self.assertLogs('mtp', level='ERROR'), self.assertRaises(HttpServerError):
+            credit_individual_credit_to_nomis(None, {}, 48, self.details)
+
+        first_claim, retried_claim, release = api_session.post.call_args_list
+        self.assertEqual(first_claim, mock.call('credits/48/actions/claim-nomis-credit/', json=self.claim_request))
+        self.assertEqual(first_claim, retried_claim)
+        self.assertEqual(release, mock.call('credits/48/actions/release-nomis-credit-claim/', json={
+            'claim_token': first_claim.kwargs['json']['claim_token'], 'abandon': True,
+        }))
+        nomis.create_transaction.assert_not_called()
+        nomis.get_transaction_by_client_unique_ref.assert_not_called()
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
     def test_ineligible_credit_skips_nomis(self, nomis, get_session):
         get_session.return_value.post.return_value.status_code = 204
 
