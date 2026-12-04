@@ -1,7 +1,7 @@
 import logging
 from threading import local
 from urllib.parse import urljoin, urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.utils.dateformat import format as format_date
@@ -16,7 +16,8 @@ import requests
 from requests.exceptions import ChunkedEncodingError, ConnectionError, HTTPError, RequestException, Timeout
 
 logger = logging.getLogger('mtp')
-_TRANSIENT_CLAIM_API_ERRORS = (ChunkedEncodingError, ConnectionError, HttpServerError, Timeout)
+_TRANSIENT_API_ERRORS = (ChunkedEncodingError, ConnectionError, HttpServerError, Timeout)
+_CLAIM_RESPONSE_ERRORS = _TRANSIENT_API_ERRORS + (ValueError,)
 
 thread_local = local()
 thread_local.nomis_session = requests.Session()
@@ -47,21 +48,21 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
     api_session = get_api_session_with_session(user, user_session)
     selected_details = {field: credit[field] for field in ('prison', 'prisoner_number', 'amount')}
     claim_token = str(uuid4())
-    selected_details['claim_token'] = claim_token
     try:
-        claim = _post_nomis_claim_action(
-            api_session, f'credits/{credit_id}/actions/claim-nomis-credit/', selected_details,
+        claim = _post_credit_action(
+            api_session, f'credits/{credit_id}/actions/claim-nomis-credit/',
+            {**selected_details, 'claim_token': claim_token},
         )
-    except _TRANSIENT_CLAIM_API_ERRORS:
+        if claim.status_code == requests.codes.no_content:
+            return
+        attempt = _parse_nomis_claim(claim, selected_details)
+    except _CLAIM_RESPONSE_ERRORS:
         _release_nomis_claim(api_session, credit_id, claim_token, abandon=True)
         raise
-    if claim.status_code == requests.codes.no_content:
-        return
 
     if not hasattr(thread_local, 'nomis_session'):
         thread_local.nomis_session = requests.Session()
 
-    attempt = claim.json()
     amount = attempt['amount']
     transaction_args = {
         'prison_id': attempt['prison'],
@@ -79,7 +80,7 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
         return
 
     credit_update = {'id': credit_id, 'credited': True, 'nomis_transaction_id': transaction_id}
-    result = api_session.post('credits/actions/credit/', json=[credit_update])
+    result = _post_credit_action(api_session, 'credits/actions/credit/', [credit_update])
     if result.status_code != requests.codes.no_content:
         return
 
@@ -104,11 +105,25 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
         )
 
 
-def _post_nomis_claim_action(api_session, path, payload):
-    # The token identifies the same claim across API retries and protects later claims from stale releases.
+def _parse_nomis_claim(response, selected_details):
+    if response.status_code not in (requests.codes.ok, requests.codes.created):
+        raise ValueError(f'Unexpected status {response.status_code} from NOMIS credit claim')
+    attempt = response.json()
+    if not isinstance(attempt, dict) or any(attempt.get(field) != value for field, value in selected_details.items()):
+        raise ValueError('NOMIS claim details do not match the selected credit')
+    if response.status_code == requests.codes.created:
+        token = attempt.get('claim_token')
+        if not isinstance(token, str):
+            raise ValueError('Missing or invalid token in NOMIS credit claim')
+        UUID(token)
+    return attempt
+
+
+def _post_credit_action(api_session, path, payload):
+    # Claim and release requests carry a stable token. The API completes a credit only while it is pending.
     try:
         return api_session.post(path, json=payload)
-    except _TRANSIENT_CLAIM_API_ERRORS:
+    except _TRANSIENT_API_ERRORS:
         return api_session.post(path, json=payload)
 
 
@@ -116,7 +131,7 @@ def _release_nomis_claim(api_session, credit_id, claim_token, *, abandon=False):
     payload = {'claim_token': claim_token}
     if abandon:
         payload['abandon'] = True
-    _post_nomis_claim_action(api_session, f'credits/{credit_id}/actions/release-nomis-credit-claim/', payload)
+    _post_credit_action(api_session, f'credits/{credit_id}/actions/release-nomis-credit-claim/', payload)
 
 
 def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_session):
