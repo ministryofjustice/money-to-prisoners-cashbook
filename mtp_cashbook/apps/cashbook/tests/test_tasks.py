@@ -250,3 +250,61 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
                 {'id': 48, 'credited': True, 'nomis_transaction_id': '6179604-1'},
             ]),
         ])
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    def test_rejected_post_recovers_an_existing_payment(self, nomis, get_session):
+        api_session = get_session.return_value
+        api_session.post.side_effect = [
+            mock.Mock(status_code=201, **{'json.return_value': {**self.details, 'claim_token': self.claim_token}}),
+            mock.Mock(status_code=204),
+        ]
+        self._reject_nomis_post(nomis)
+        nomis.get_transaction_by_client_unique_ref.return_value = {
+            'id': '6179604-1', 'amount': 5200, 'type': {'code': 'MTDS'},
+        }
+
+        with self.assertLogs('mtp', level='WARNING'):
+            credit_individual_credit_to_nomis(None, {}, 48, {**self.details, 'sender_name': 'Sender'})
+
+        nomis.create_transaction.assert_called_once()
+        nomis.get_transaction_by_client_unique_ref.assert_called_once()
+        self.assertEqual(api_session.post.call_args_list, [
+            mock.call('credits/48/actions/claim-nomis-credit/', json=self.claim_request),
+            mock.call('credits/actions/credit/', json=[
+                {'id': 48, 'credited': True, 'nomis_transaction_id': '6179604-1'},
+            ]),
+        ])
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    def test_rejected_credit_stays_pending_when_lookup_is_inconclusive(self, nomis, get_session):
+        api_session = get_session.return_value
+        api_session.post.return_value = mock.Mock(
+            status_code=201, **{'json.return_value': {**self.details, 'claim_token': self.claim_token}},
+        )
+        self._reject_nomis_post(nomis)
+        lookup_errors = [
+            mock.Mock(status_code=503),
+            mock.Mock(status_code=404, **{'json.return_value': {'userMessage': 'Offender Not Found'}}),
+            mock.Mock(status_code=404, **{'json.return_value': {'userMessage': 'Resource with id [49] not found.'}}),
+        ]
+        for error in lookup_errors:
+            with self.subTest(error=error):
+                api_session.post.reset_mock()
+                nomis.get_transaction_by_client_unique_ref.reset_mock()
+                nomis.get_transaction_by_client_unique_ref.side_effect = HTTPError(response=error)
+
+                with self.assertLogs('mtp', level='ERROR'):
+                    credit_individual_credit_to_nomis(None, {}, 48, {**self.details, 'sender_name': 'Sender'})
+
+                nomis.get_transaction_by_client_unique_ref.assert_called_once()
+                api_session.post.assert_called_once_with(
+                    'credits/48/actions/claim-nomis-credit/', json=self.claim_request,
+                )
+
+    def _reject_nomis_post(self, nomis):
+        nomis.create_transaction.side_effect = HTTPError(response=mock.Mock(
+            status_code=400, url='https://nomis.test/prison/BXI/offenders/A1234BC/transactions',
+            **{'json.return_value': {'userMessage': 'ORA-20017: Offender not in specified prison'}},
+        ))

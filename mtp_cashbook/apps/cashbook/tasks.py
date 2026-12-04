@@ -75,7 +75,7 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
             credit_id, credit['sender_name'], attempt, transaction_args, api_session,
         )
     else:
-        transaction_id = find_nomis_credit(credit_id, amount, transaction_args)
+        transaction_id, _ = find_nomis_credit(credit_id, amount, transaction_args)
     if not transaction_id:
         return
 
@@ -136,6 +136,7 @@ def _release_nomis_claim(api_session, credit_id, claim_token, *, abandon=False):
 
 def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_session):
     amount = attempt['amount']
+    rejected = False
     try:
         response = nomis.create_transaction(
             **transaction_args, amount=amount, description=f'Sent by {sender_name}', transaction_type='MTDS',
@@ -152,10 +153,7 @@ def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_ses
             logger.error('Credit %(credit_id)s was already present in NOMIS', {'credit_id': credit_id})
         elif is_nomis_credit_rejection(e.response):
             logger.warning('Credit %(credit_id)s was rejected by NOMIS', {'credit_id': credit_id})
-            _post_credit_action(api_session, 'credits/actions/setmanual/', {
-                'credit_ids': [int(credit_id)], 'claim_token': attempt['claim_token'],
-            })
-            return None
+            rejected = True
         else:
             logger.error('NOMIS returned HTTP %(status)s for credit %(credit_id)s', {
                 'status': status, 'credit_id': credit_id,
@@ -163,18 +161,19 @@ def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_ses
     except RequestException:
         logger.exception('NOMIS transaction outcome is unknown for credit %(credit_id)s', {'credit_id': credit_id})
 
-    return find_nomis_credit(credit_id, amount, transaction_args)
+    transaction_id, reference_missing = find_nomis_credit(credit_id, amount, transaction_args)
+    if rejected and reference_missing:
+        _post_credit_action(api_session, 'credits/actions/setmanual/', {
+            'credit_ids': [int(credit_id)], 'claim_token': attempt['claim_token'],
+        })
+    return transaction_id
 
 
 def is_nomis_credit_rejection(response):
     if response.status_code not in (400, 404) or not urlsplit(response.url or '').path.endswith('/transactions'):
         return False
-    try:
-        error = response.json()
-    except ValueError:
-        return False
-    message = error.get('userMessage') if isinstance(error, dict) else None
-    if not isinstance(message, str):
+    message = _nomis_error_message(response)
+    if message is None:
         return False
     if response.status_code == 404:
         return message in ('Offender Not Found', 'Prison Not Found')
@@ -187,25 +186,37 @@ def is_nomis_credit_rejection(response):
     ))
 
 
+def _nomis_error_message(response):
+    try:
+        error = response.json()
+    except ValueError:
+        return None
+    message = error.get('userMessage') if isinstance(error, dict) else None
+    return message if isinstance(message, str) else None
+
+
 def find_nomis_credit(credit_id, amount, transaction_args):
+    """Return the matching transaction ID and whether NOMIS confirmed the reference was absent."""
     try:
         existing = nomis.get_transaction_by_client_unique_ref(**transaction_args)
     except HTTPError as e:
-        if e.response.status_code != requests.codes.not_found:
-            logger.exception('NOMIS lookup failed for credit %(credit_id)s', {'credit_id': credit_id})
-        return None
+        missing_message = f'Resource with id [{transaction_args["record_id"]}] not found.'
+        if e.response.status_code == requests.codes.not_found and _nomis_error_message(e.response) == missing_message:
+            return None, True
+        logger.exception('NOMIS lookup failed for credit %(credit_id)s', {'credit_id': credit_id})
+        return None, False
     except RequestException:
         logger.exception('NOMIS lookup failed for credit %(credit_id)s', {'credit_id': credit_id})
-        return None
+        return None, False
 
     transaction_type = existing.get('type') if isinstance(existing, dict) else None
     if (
         isinstance(transaction_type, dict) and transaction_type.get('code') == 'MTDS' and
         existing.get('amount') == amount and existing.get('id')
     ):
-        return existing['id']
+        return existing['id'], False
     logger.error('NOMIS transaction did not match credit %(credit_id)s', {'credit_id': credit_id})
-    return None
+    return None, False
 
 
 NOMIS_ACCOUNTS = {'cash', 'spends', 'savings'}

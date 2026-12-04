@@ -120,6 +120,9 @@ If the API claim response is lost, Cashbook retries the claim request once with 
 token before contacting NOMIS. If both claim requests fail, Cashbook tries to retire the
 token so that a later submission can claim the credit with a fresh token. Cashbook can
 also release a claim once it has established that the credit POST was never sent.
+After a definite NOMIS rejection, Cashbook checks the original reference before moving
+the credit to the manual queue. A matching transaction completes the credit, and an
+inconclusive lookup leaves it pending for support.
 After an ambiguous NOMIS outcome, submitting the credit again checks its original
 reference. If the outcome is still unknown, the credit stays pending. Support should
 confirm that the original worker has finished and check the original credit reference

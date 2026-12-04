@@ -585,6 +585,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             self.assertIn([{'id': 1, 'credited': True, 'nomis_transaction_id': 'A1234BC-1'}], completion)
 
     @mock.patch('cashbook.tasks.nomis.create_transaction')
+    @mock.patch('cashbook.tasks.nomis.get_transaction_by_client_unique_ref')
     @mock.patch(
         'cashbook.views.prisoner_search.get_location',
         return_value={
@@ -592,7 +593,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             'name': 'LEEDS (HMP)',
         },
     )
-    def test_new_credits_submit_with_uncreditable(self, _, mock_create_transaction):
+    def test_new_credits_submit_with_uncreditable(self, _, mock_lookup, mock_create_transaction):
         def create_transaction(**kwargs):
             if kwargs['record_id'] == '1':
                 raise HTTPError(response=mock.Mock(
@@ -602,6 +603,9 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             return {'id': 'A1234GG-1'}
 
         mock_create_transaction.side_effect = create_transaction
+        mock_lookup.side_effect = HTTPError(response=mock.Mock(
+            status_code=404, **{'json.return_value': {'userMessage': 'Resource with id [1] not found.'}},
+        ))
         with NotifyMock() as rsps:
             # get new credits
             rsps.add(
