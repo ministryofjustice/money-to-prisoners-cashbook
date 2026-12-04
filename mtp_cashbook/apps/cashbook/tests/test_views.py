@@ -630,6 +630,14 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
                 status=201,
             )
             mock_nomis_credit_claims(rsps, CREDIT_1, CREDIT_2)
+            rsps.add(
+                rsps.POST,
+                api_url('/credits/1/actions/record-nomis-credit-rejection/'),
+                match=[responses.matchers.json_params_matcher({
+                    'claim_token': 'a11d8ce9-c0f7-4c44-8838-7a0e4c964a55',
+                })],
+                status=204,
+            )
             # credit credits to NOMIS and API
             rsps.add(
                 rsps.POST,

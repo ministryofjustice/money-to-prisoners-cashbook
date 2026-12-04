@@ -14,6 +14,9 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
     details = {'prison': 'BXI', 'prisoner_number': 'A1234BC', 'amount': 5200}
     claim_request = {**details, 'claim_token': mock.ANY}
     claim_token = 'a11d8ce9-c0f7-4c44-8838-7a0e4c964a55'
+    record_rejection = mock.call(
+        'credits/48/actions/record-nomis-credit-rejection/', json={'claim_token': claim_token},
+    )
 
     @mock.patch('cashbook.tasks.get_api_session_with_session')
     @mock.patch('cashbook.tasks.nomis')
@@ -258,6 +261,7 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
         api_session.post.side_effect = [
             mock.Mock(status_code=201, **{'json.return_value': {**self.details, 'claim_token': self.claim_token}}),
             mock.Mock(status_code=204),
+            mock.Mock(status_code=204),
         ]
         self._reject_nomis_post(nomis)
         nomis.get_transaction_by_client_unique_ref.return_value = {
@@ -271,6 +275,7 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
         nomis.get_transaction_by_client_unique_ref.assert_called_once()
         self.assertEqual(api_session.post.call_args_list, [
             mock.call('credits/48/actions/claim-nomis-credit/', json=self.claim_request),
+            self.record_rejection,
             mock.call('credits/actions/credit/', json=[
                 {'id': 48, 'credited': True, 'nomis_transaction_id': '6179604-1'},
             ]),
@@ -299,9 +304,43 @@ class CreditNOMISTaskTestCase(SimpleTestCase):
                     credit_individual_credit_to_nomis(None, {}, 48, {**self.details, 'sender_name': 'Sender'})
 
                 nomis.get_transaction_by_client_unique_ref.assert_called_once()
-                api_session.post.assert_called_once_with(
-                    'credits/48/actions/claim-nomis-credit/', json=self.claim_request,
-                )
+                self.assertEqual(api_session.post.call_args_list, [
+                    mock.call('credits/48/actions/claim-nomis-credit/', json=self.claim_request),
+                    self.record_rejection,
+                ])
+
+    @mock.patch('cashbook.tasks.get_api_session_with_session')
+    @mock.patch('cashbook.tasks.nomis')
+    def test_rejected_credit_can_move_to_manual_after_later_lookup_confirms_absence(self, nomis, get_session):
+        api_session = get_session.return_value
+        api_session.post.side_effect = [
+            mock.Mock(status_code=201, **{'json.return_value': {**self.details, 'claim_token': self.claim_token}}),
+            mock.Mock(status_code=204),
+            mock.Mock(status_code=200, **{'json.return_value': {
+                **self.details, 'rejected_claim_token': self.claim_token,
+            }}),
+            mock.Mock(status_code=204),
+        ]
+        self._reject_nomis_post(nomis)
+        nomis.get_transaction_by_client_unique_ref.side_effect = [
+            HTTPError(response=mock.Mock(status_code=503)),
+            HTTPError(response=mock.Mock(
+                status_code=404, **{'json.return_value': {'userMessage': 'Resource with id [48] not found.'}},
+            )),
+        ]
+
+        credit = {**self.details, 'sender_name': 'Sender'}
+        with self.assertLogs('mtp', level='ERROR'):
+            credit_individual_credit_to_nomis(None, {}, 48, credit)
+        credit_individual_credit_to_nomis(None, {}, 48, credit)
+
+        nomis.create_transaction.assert_called_once()
+        self.assertEqual(api_session.post.call_args_list, [
+            mock.call('credits/48/actions/claim-nomis-credit/', json=self.claim_request),
+            self.record_rejection,
+            mock.call('credits/48/actions/claim-nomis-credit/', json=self.claim_request),
+            mock.call('credits/actions/setmanual/', json={'credit_ids': [48], 'claim_token': self.claim_token}),
+        ])
 
     def _reject_nomis_post(self, nomis):
         nomis.create_transaction.side_effect = HTTPError(response=mock.Mock(
