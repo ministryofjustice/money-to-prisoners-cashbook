@@ -630,6 +630,9 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             rsps.add(
                 rsps.POST,
                 api_url('/credits/actions/setmanual/'),
+                match=[responses.matchers.json_params_matcher({
+                    'credit_ids': [1], 'claim_token': 'a11d8ce9-c0f7-4c44-8838-7a0e4c964a55',
+                })],
                 status=204,
             )
             rsps.add(

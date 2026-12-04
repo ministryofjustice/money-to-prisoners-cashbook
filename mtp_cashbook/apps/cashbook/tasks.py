@@ -152,7 +152,9 @@ def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_ses
             logger.error('Credit %(credit_id)s was already present in NOMIS', {'credit_id': credit_id})
         elif is_nomis_credit_rejection(e.response):
             logger.warning('Credit %(credit_id)s was rejected by NOMIS', {'credit_id': credit_id})
-            api_session.post('credits/actions/setmanual/', json={'credit_ids': [int(credit_id)]})
+            _post_credit_action(api_session, 'credits/actions/setmanual/', {
+                'credit_ids': [int(credit_id)], 'claim_token': attempt['claim_token'],
+            })
             return None
         else:
             logger.error('NOMIS returned HTTP %(status)s for credit %(credit_id)s', {
