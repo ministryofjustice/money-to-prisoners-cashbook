@@ -1,11 +1,12 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest import mock
 import logging
 
 from django.core import mail
 from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 from mtp_common.test_utils import silence_logger
 from mtp_common.test_utils.notify import NotifyMock, GOVUK_NOTIFY_TEST_API_KEY
 from requests.exceptions import HTTPError
@@ -60,6 +61,19 @@ EXPIRED_PROCESSING_BATCH = {
     'created': datetime.now().isoformat(),
     'expired': True
 }
+
+
+def mock_nomis_credit_claims(rsps, *credits):
+    for credit in credits:
+        def claim(request):
+            selected = json.loads(request.body)
+            selected.update(expires_at=(timezone.now() + timedelta(minutes=10)).isoformat(), lookup_required=False)
+            return 201, {}, json.dumps(selected)
+
+        rsps.add_callback(
+            rsps.POST, api_url(f'/credits/{credit["id"]}/actions/claim-nomis-credit/'),
+            callback=claim, content_type='application/json',
+        )
 
 
 @override_settings(
@@ -180,7 +194,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             self.assertContains(response, 'name="submit_new" value="submit"')
 
     @mock.patch(
-        'cashbook.tasks.nomis.create_transaction',
+        'cashbook.tasks.nomis.create_credit_transaction',
         # return {'id' == '<prisoner-number>-1'}
         side_effect=lambda **kwargs: {'id': f'{kwargs["prisoner_number"]}-1'},
     )
@@ -208,6 +222,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
                 api_url('/credits/batches/'),
                 status=201,
             )
+            mock_nomis_credit_claims(rsps, CREDIT_1, CREDIT_2)
             rsps.add(
                 rsps.POST,
                 api_url('/credits/actions/credit/'),
@@ -291,9 +306,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
                         prison_id='BXI',
                         prisoner_number='A1234BC',
                         record_id='1',
-                        retries=1,
                         session=request_nomis_session_used,
-                        transaction_type='MTDS',
                     ),
                     mock.call(
                         amount=4500,
@@ -301,9 +314,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
                         prison_id='BXI',
                         prisoner_number='A1234GG',
                         record_id='2',
-                        retries=1,
                         session=request_nomis_session_used,
-                        transaction_type='MTDS',
                     ),
                 ],
                 any_order=True,
@@ -356,7 +367,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             self.assertEqual(prison, 'BXI', msg='Unexpected test data')
             return balances[prisoner_number]
 
-        mock_nomis.create_transaction = create_transaction
+        mock_nomis.create_credit_transaction = create_transaction
         mock_nomis.get_account_balances = get_account_balances
 
         with NotifyMock() as rsps:
@@ -382,6 +393,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
                 api_url('/credits/batches/'),
                 status=201,
             )
+            mock_nomis_credit_claims(rsps, CREDIT_1, CREDIT_2)
             rsps.add(
                 rsps.POST,
                 api_url('/credits/actions/credit/'),
@@ -460,14 +472,18 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             )
         )
 
+    @mock.patch('cashbook.tasks.nomis.create_credit_transaction')
     @mock.patch(
-        'cashbook.tasks.nomis.create_transaction',
-        side_effect=[
-            HTTPError(response=mock.Mock(status_code=409)),
-            {'id': 'A1234GG-1'},
-        ],
+        'cashbook.tasks.nomis.get_transaction_by_client_unique_ref',
+        return_value={'id': 'A1234BC-1', 'amount': CREDIT_1['amount'], 'type': {'code': 'MTDS'}},
     )
-    def test_new_credits_submit_with_conflict(self, _):
+    def test_new_credits_submit_with_conflict(self, mock_lookup, mock_create_transaction):
+        def create_transaction(**kwargs):
+            if kwargs['record_id'] == '1':
+                raise HTTPError(response=mock.Mock(status_code=409))
+            return {'id': 'A1234GG-1'}
+
+        mock_create_transaction.side_effect = create_transaction
         with NotifyMock() as rsps:
             # get new credits
             rsps.add(
@@ -491,6 +507,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
                 api_url('/credits/batches/'),
                 status=201,
             )
+            mock_nomis_credit_claims(rsps, CREDIT_1, CREDIT_2)
             rsps.add(
                 rsps.POST,
                 api_url('/credits/actions/credit/'),
@@ -549,7 +566,7 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             )
 
             self.login()
-            with silence_logger(name='mtp', level=logging.ERROR):
+            with self.assertLogs('mtp', level='ERROR') as logs:
                 response = self.client.post(
                     self.url,
                     data={'credits': [1, 2], 'submit_new': 'submit'},
@@ -559,14 +576,16 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             self.assertContains(response, '2 credits sent to NOMIS')
             self.assertEqual(len(mail.outbox), 0)
             self.assertEqual(len(rsps.send_email_calls), 2)
+            self.assertIn('ERROR:mtp:Credit 1 was already present in NOMIS', logs.output)
+            self.assertEqual(mock_lookup.call_args.kwargs['record_id'], '1')
+            completion = [
+                json.loads(call.request.body) for call in rsps.calls
+                if call.request.url.endswith('/credits/actions/credit/')
+            ]
+            self.assertIn([{'id': 1, 'credited': True, 'nomis_transaction_id': 'A1234BC-1'}], completion)
 
-    @mock.patch(
-        'cashbook.tasks.nomis.create_transaction',
-        side_effect=[
-            HTTPError(response=mock.Mock(status_code=400)),
-            {'id': 'A1234GG-1'},
-        ],
-    )
+    @mock.patch('cashbook.tasks.nomis.create_credit_transaction')
+    @mock.patch('cashbook.tasks.nomis.get_transaction_by_client_unique_ref')
     @mock.patch(
         'cashbook.views.prisoner_search.get_location',
         return_value={
@@ -574,7 +593,19 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
             'name': 'LEEDS (HMP)',
         },
     )
-    def test_new_credits_submit_with_uncreditable(self, *_):
+    def test_new_credits_submit_with_uncreditable(self, _, mock_lookup, mock_create_transaction):
+        def create_transaction(**kwargs):
+            if kwargs['record_id'] == '1':
+                raise HTTPError(response=mock.Mock(
+                    status_code=400, url='https://nomis.test/prison/BXI/offenders/A1234BC/transactions',
+                    **{'json.return_value': {'userMessage': 'ORA-20017: Offender not in specified prison'}},
+                ))
+            return {'id': 'A1234GG-1'}
+
+        mock_create_transaction.side_effect = create_transaction
+        mock_lookup.side_effect = HTTPError(response=mock.Mock(
+            status_code=404, **{'json.return_value': {'userMessage': 'Resource with id [1] not found.'}},
+        ))
         with NotifyMock() as rsps:
             # get new credits
             rsps.add(
@@ -598,10 +629,12 @@ class NewCreditsViewTestCase(MTPBaseTestCase):
                 api_url('/credits/batches/'),
                 status=201,
             )
+            mock_nomis_credit_claims(rsps, CREDIT_1, CREDIT_2)
             # credit credits to NOMIS and API
             rsps.add(
                 rsps.POST,
                 api_url('/credits/actions/setmanual/'),
+                match=[responses.matchers.json_params_matcher({'credit_ids': [1]}, strict_match=False)],
                 status=204,
             )
             rsps.add(

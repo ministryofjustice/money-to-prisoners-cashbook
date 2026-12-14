@@ -109,6 +109,25 @@ NB: you should pull updates before pushing to merge correctly.
 
 This is handled by [money-to-prisoners-deploy](https://github.com/ministryofjustice/money-to-prisoners-deploy/).
 
+### NOMIS credit recovery
+
+Release the shared client and apply the API credit reservation migration before
+deploying Cashbook. Old and new workers can overlap during the rolling deployment.
+While old workers are running, monitor for NOMIS conflicts. Both versions use the
+same unique credit reference. The API requires a NOMIS transaction ID to complete a
+reserved credit and the active claim token to move it to the manual queue.
+
+A reservation lasts ten minutes. While it is active, another submission can look up
+the transaction. Once it expires, the next submission can take over. The worker
+checks the original reference and sends another POST only after NOMIS confirms the
+reference is absent. Cashbook records a matching transaction and keeps the credit
+pending when the lookup is inconclusive. After a 400 or 404 from the credit POST,
+a confirming lookup allows the worker to move the credit to the manual queue.
+
+Keep the reservation data if rolling back Cashbook. The same API rules protect
+reserved credits while the old image runs. After returning to the new image,
+clerks can resubmit pending credits to recover them by their original reference.
+
 ## Additional Bespoke Packages
 
 There are several dependencies of the ``money-to-prisoners-cashbook`` python library which are maintained by this team, so they may require code-changes when the dependencies (e.g. Django) of the ``money-to-prisoners-cashbook`` python library are incremented.
