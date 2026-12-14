@@ -111,25 +111,22 @@ This is handled by [money-to-prisoners-deploy](https://github.com/ministryofjust
 
 ### NOMIS credit recovery
 
-Release the shared client and apply the API credit-claim migrations before deploying
-Cashbook. Pause Cashbook credit submissions and drain the old workers before enabling
-the new workers. Preserve the API claim records if rolling back after the new workers
-have run, and resolve any pending attempts before resuming automatic crediting on old code.
+Release the shared client and apply the API credit reservation migration before
+deploying Cashbook. Old and new workers can overlap during the rolling deployment.
+While old workers are running, monitor for NOMIS conflicts. Both versions use the
+same unique credit reference. The API requires a NOMIS transaction ID to complete a
+reserved credit and the active claim token to move it to the manual queue.
 
-If the API claim response is lost, Cashbook retries the claim request once with the same
-token before contacting NOMIS. If both claim requests fail, Cashbook tries to retire the
-token so that a later submission can claim the credit with a fresh token. Cashbook can
-also release a claim once it has established that the credit POST was never sent.
-After a definite NOMIS rejection, Cashbook records the rejection and checks the
-original reference. A matching transaction completes the credit. If that lookup
-is inconclusive, the original clerk can submit the credit again to repeat the
-lookup. It moves to their manual queue once NOMIS confirms the reference is absent.
-After an ambiguous NOMIS outcome, submitting the credit again checks its original
-reference. If the outcome is still unknown, the credit stays pending. Support should
-confirm that the original worker has finished and check the original credit reference
-with Syscon. Once Syscon confirms that no credit was applied, run
-`manage.py mark_unposted_nomis_credit_manual <credit_id> <clerk> --confirmed-unposted` in the
-API to move the credit into the clerk's manual queue.
+A reservation lasts ten minutes. While it is active, another submission can look up
+the transaction. Once it expires, the next submission can take over. The worker
+checks the original reference and sends another POST only after NOMIS confirms the
+reference is absent. Cashbook records a matching transaction and keeps the credit
+pending when the lookup is inconclusive. After a 400 or 404 from the credit POST,
+a confirming lookup allows the worker to move the credit to the manual queue.
+
+Keep the reservation data if rolling back Cashbook. The same API rules protect
+reserved credits while the old image runs. After returning to the new image,
+clerks can resubmit pending credits to recover them by their original reference.
 
 ## Additional Bespoke Packages
 

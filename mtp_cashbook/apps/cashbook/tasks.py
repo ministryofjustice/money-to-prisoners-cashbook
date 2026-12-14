@@ -1,10 +1,12 @@
 import logging
 from threading import local
-from urllib.parse import urljoin, urlsplit
-from uuid import UUID, uuid4
+from urllib.parse import urljoin
+from uuid import uuid4
 
 from django.conf import settings
+from django.utils import timezone
 from django.utils.dateformat import format as format_date
+from django.utils.dateparse import parse_datetime
 from mtp_common import nomis
 from mtp_common.auth.api_client import get_api_session_with_session
 from mtp_common.auth.exceptions import HttpServerError
@@ -17,7 +19,6 @@ from requests.exceptions import ChunkedEncodingError, ConnectionError, HTTPError
 
 logger = logging.getLogger('mtp')
 _TRANSIENT_API_ERRORS = (ChunkedEncodingError, ConnectionError, HttpServerError, Timeout)
-_CLAIM_RESPONSE_ERRORS = _TRANSIENT_API_ERRORS + (ValueError,)
 
 thread_local = local()
 thread_local.nomis_session = requests.Session()
@@ -48,17 +49,13 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
     api_session = get_api_session_with_session(user, user_session)
     selected_details = {field: credit[field] for field in ('prison', 'prisoner_number', 'amount')}
     claim_token = str(uuid4())
-    try:
-        claim = _post_credit_action(
-            api_session, f'credits/{credit_id}/actions/claim-nomis-credit/',
-            {**selected_details, 'claim_token': claim_token},
-        )
-        if claim.status_code == requests.codes.no_content:
-            return
-        attempt = _parse_nomis_claim(claim, selected_details)
-    except _CLAIM_RESPONSE_ERRORS:
-        _release_nomis_claim(api_session, credit_id, claim_token, abandon=True)
-        raise
+    claim = _post_credit_action(
+        api_session, f'credits/{credit_id}/actions/claim-nomis-credit/',
+        {**selected_details, 'claim_token': claim_token},
+    )
+    if claim.status_code == requests.codes.no_content:
+        return
+    attempt = _parse_nomis_claim(claim, selected_details, claim_token)
 
     if not hasattr(thread_local, 'nomis_session'):
         thread_local.nomis_session = requests.Session()
@@ -70,13 +67,16 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
         'record_id': str(credit_id),
         'session': thread_local.nomis_session,
     }
-    if claim.status_code == requests.codes.created:
+    transaction_id = None
+    reference_missing = True
+    if claim.status_code == requests.codes.ok or attempt['lookup_required']:
+        transaction_id, reference_missing = find_nomis_credit(credit_id, amount, transaction_args)
+    if (
+        claim.status_code == requests.codes.created and reference_missing
+        and attempt['expires_at'] > timezone.now()
+    ):
         transaction_id = post_nomis_credit(
-            credit_id, credit['sender_name'], attempt, transaction_args, api_session,
-        )
-    else:
-        transaction_id = _reconcile_nomis_credit(
-            credit_id, amount, transaction_args, api_session, attempt.get('rejected_claim_token'),
+            credit_id, credit['sender_name'], amount, claim_token, transaction_args, api_session,
         )
     if not transaction_id:
         return
@@ -107,93 +107,63 @@ def credit_individual_credit_to_nomis(user, user_session, credit_id, credit):
         )
 
 
-def _parse_nomis_claim(response, selected_details):
+def _parse_nomis_claim(response, selected_details, claim_token):
     if response.status_code not in (requests.codes.ok, requests.codes.created):
         raise ValueError(f'Unexpected status {response.status_code} from NOMIS credit claim')
     attempt = response.json()
     if not isinstance(attempt, dict) or any(attempt.get(field) != value for field, value in selected_details.items()):
         raise ValueError('NOMIS claim details do not match the selected credit')
-    token_field = 'claim_token' if response.status_code == requests.codes.created else 'rejected_claim_token'
-    if response.status_code == requests.codes.created or token_field in attempt:
-        token = attempt.get(token_field)
-        if not isinstance(token, str):
-            raise ValueError('Missing or invalid token in NOMIS credit claim')
-        UUID(token)
+    if response.status_code == requests.codes.created:
+        expiry = attempt.get('expires_at')
+        expiry = parse_datetime(expiry) if isinstance(expiry, str) else None
+        if (
+            attempt.get('claim_token') != claim_token or not isinstance(attempt.get('lookup_required'), bool)
+            or expiry is None or timezone.is_naive(expiry)
+        ):
+            raise ValueError('Invalid NOMIS credit reservation')
+        attempt['expires_at'] = expiry
     return attempt
 
 
 def _post_credit_action(api_session, path, payload):
-    # Claim updates carry a stable token. Manual handoff and completion only apply while the credit is pending.
+    # The API handles a repeated claim token and only completes or hands off a pending credit once.
     try:
         return api_session.post(path, json=payload)
     except _TRANSIENT_API_ERRORS:
         return api_session.post(path, json=payload)
 
 
-def _release_nomis_claim(api_session, credit_id, claim_token, *, abandon=False):
-    payload = {'claim_token': claim_token}
-    if abandon:
-        payload['abandon'] = True
-    _post_credit_action(api_session, f'credits/{credit_id}/actions/release-nomis-credit-claim/', payload)
-
-
-def post_nomis_credit(credit_id, sender_name, attempt, transaction_args, api_session):
-    amount = attempt['amount']
-    rejected_claim_token = None
+def post_nomis_credit(credit_id, sender_name, amount, claim_token, transaction_args, api_session):
+    rejected = False
     try:
-        response = nomis.create_transaction(
-            **transaction_args, amount=amount, description=f'Sent by {sender_name}', transaction_type='MTDS',
+        response = nomis.create_credit_transaction(
+            **transaction_args, amount=amount, description=f'Sent by {sender_name}',
         )
         if isinstance(response, dict) and response.get('id'):
             return response['id']
     except CreditTransactionNotSent:
-        logger.warning('NOMIS credit %(credit_id)s could not be sent', {'credit_id': credit_id}, exc_info=True)
-        _release_nomis_claim(api_session, credit_id, attempt['claim_token'])
+        logger.warning('NOMIS credit %(credit_id)s did not reach processing', {'credit_id': credit_id}, exc_info=True)
         return None
-    except HTTPError as e:
-        status = e.response.status_code
-        if status == 409:
-            logger.error('Credit %(credit_id)s was already present in NOMIS', {'credit_id': credit_id})
-        elif is_nomis_credit_rejection(e.response):
+    except HTTPError as exc:
+        status = exc.response.status_code
+        if status == requests.codes.conflict:
+            logger.error('Credit %(credit_id)s was already present in NOMIS', {'credit_id': credit_id})  # noqa: LOG005
+        elif status in (requests.codes.bad_request, requests.codes.not_found):
             logger.warning('Credit %(credit_id)s was rejected by NOMIS', {'credit_id': credit_id})
-            rejected_claim_token = attempt['claim_token']
-            _post_credit_action(api_session, f'credits/{credit_id}/actions/record-nomis-credit-rejection/', {
-                'claim_token': rejected_claim_token,
-            })
+            rejected = True
         else:
-            logger.error('NOMIS returned HTTP %(status)s for credit %(credit_id)s', {
+            logger.error('NOMIS returned HTTP %(status)s for credit %(credit_id)s', {  # noqa: LOG005
                 'status': status, 'credit_id': credit_id,
             })
     except RequestException:
         logger.exception('NOMIS transaction outcome is unknown for credit %(credit_id)s', {'credit_id': credit_id})
 
-    return _reconcile_nomis_credit(credit_id, amount, transaction_args, api_session, rejected_claim_token)
-
-
-def _reconcile_nomis_credit(credit_id, amount, transaction_args, api_session, rejected_claim_token):
     transaction_id, reference_missing = find_nomis_credit(credit_id, amount, transaction_args)
-    if rejected_claim_token and reference_missing:
+    if rejected and reference_missing:
         _post_credit_action(api_session, 'credits/actions/setmanual/', {
-            'credit_ids': [int(credit_id)], 'claim_token': rejected_claim_token,
+            'credit_ids': [int(credit_id)], 'claim_token': claim_token,
         })
     return transaction_id
-
-
-def is_nomis_credit_rejection(response):
-    if response.status_code not in (400, 404) or not urlsplit(response.url or '').path.endswith('/transactions'):
-        return False
-    message = _nomis_error_message(response)
-    if message is None:
-        return False
-    if response.status_code == 404:
-        return message in ('Offender Not Found', 'Prison Not Found')
-
-    # Prison API also returns HTTP 400 for an unexpected finance exception (ORA-20013).
-    return message.startswith((
-        'ORA-20009:',  # Insufficient funds
-        'ORA-20017:',  # Offender not in the specified prison
-        'ORA-20018:',  # Invalid transaction type
-    ))
 
 
 def _nomis_error_message(response):
@@ -211,7 +181,9 @@ def find_nomis_credit(credit_id, amount, transaction_args):
         existing = nomis.get_transaction_by_client_unique_ref(**transaction_args)
     except HTTPError as e:
         missing_message = f'Resource with id [{transaction_args["record_id"]}] not found.'
-        if e.response.status_code == requests.codes.not_found and _nomis_error_message(e.response) == missing_message:
+        if e.response.status_code == requests.codes.not_found and _nomis_error_message(e.response) in (
+            missing_message, 'Offender Not Found',
+        ):
             return None, True
         logger.exception('NOMIS lookup failed for credit %(credit_id)s', {'credit_id': credit_id})
         return None, False
